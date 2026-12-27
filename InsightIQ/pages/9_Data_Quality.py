@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+from pathlib import Path
 
 import pandas as pd
 import plotly.express as px
@@ -131,9 +132,14 @@ result = st.session_state.get(result_key)
 if result and result["signature"] == signature:
     cleaned = result["cleaned_dataframe"]
     report = result["quality_report"]
+    output_path_obj = Path(result["output_path"])
+    try:
+        display_path = output_path_obj.relative_to(ROOT_DIR).as_posix()
+    except ValueError:
+        display_path = output_path_obj.as_posix()
     st.success(
         "Cleaned dataset saved to "
-        f"`{result['output_path'].replace(str(ROOT_DIR) + '/', '')}`. "
+        f"`{display_path}`. "
         "The original source file was not modified."
     )
 
@@ -193,6 +199,6 @@ if result and result["signature"] == signature:
     st.download_button(
         "Download cleaned CSV",
         data=cleaned.to_csv(index=False).encode("utf-8"),
-        file_name="cleaned_superstore.csv",
+        file_name=output_path_obj.name,
         mime="text/csv",
     )

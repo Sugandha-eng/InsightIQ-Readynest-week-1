@@ -52,10 +52,19 @@ st.set_page_config(
 )
 
 stylesheet = ROOT_DIR / "assets" / "style.css"
-st.markdown(
-    f"<style>{stylesheet.read_text(encoding='utf-8')}</style>",
-    unsafe_allow_html=True,
-)
+if stylesheet.is_file():
+    st.markdown(
+        f"<style>{stylesheet.read_text(encoding='utf-8')}</style>",
+        unsafe_allow_html=True,
+    )
+
+raw_csv_files = find_csv_files(RAW_DIR)
+if CLEANED_PATH.is_file():
+    default_source_index = 0
+elif raw_csv_files:
+    default_source_index = 1
+else:
+    default_source_index = 2
 
 with st.sidebar:
     st.title("InsightIQ")
@@ -66,6 +75,7 @@ with st.sidebar:
     source_choice = st.radio(
         "Choose dataset",
         source_options,
+        index=default_source_index,
         key="insightiq_source_choice",
     )
 
@@ -87,7 +97,7 @@ if source_choice == "Cleaned Kaggle dataset":
         )
 elif source_choice == "Raw Kaggle dataset":
     source_type = "raw"
-    csv_files = find_csv_files(RAW_DIR)
+    csv_files = raw_csv_files
     if not csv_files:
         st.info(
             "No source CSV was found in `data/raw/`. Add the real Kaggle CSV there "
@@ -119,6 +129,12 @@ else:
             dataframe = load_csv(uploaded_file)
         except DatasetLoadError as error:
             st.error(str(error))
+    elif not CLEANED_PATH.is_file() and not raw_csv_files:
+        st.info(
+            "No default Kaggle dataset is bundled in this deployment. "
+            "Upload a CSV file (with **Order Date** and **Sales** columns) "
+            "in the sidebar to get started."
+        )
 
 if dataframe is not None:
     detected_mapping = detect_column_mapping(list(dataframe.columns))

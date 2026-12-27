@@ -1,0 +1,21 @@
+# Render Blueprint for InsightIQ (Streamlit monolithic Python app).
+# Matches the repository layout where the project lives inside InsightIQ/.
+services:
+  - type: web
+    name: insightiq
+    runtime: python
+    plan: free
+    rootDir: InsightIQ
+    buildCommand: pip install --upgrade pip && pip install -r requirements.txt
+    startCommand: streamlit run app.py --server.port $PORT --server.address 0.0.0.0 --server.headless true
+    healthCheckPath: /_stcore/health
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: DATABASE_URL
+        value: sqlite:///data/insightiq.db
+      # Note: On Render's free plan, the local SQLite filesystem is ephemeral.
+      # For persistent storage on a paid plan, attach a Render Disk (e.g. /var/data)
+      # and set DATABASE_URL to sqlite:////var/data/insightiq.db, or attach a
+      # managed PostgreSQL instance and add psycopg[binary] to requirements.txt.

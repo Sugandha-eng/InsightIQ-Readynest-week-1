@@ -464,13 +464,22 @@ def delete_analysis_summary(
 @lru_cache(maxsize=8)
 def _engine_for_url(database_url: str) -> Engine:
     url = make_url(database_url)
-    connect_args = {"check_same_thread": False} if url.get_backend_name() == "sqlite" else {}
+    connect_args = (
+        {"check_same_thread": False, "timeout": 30}
+        if url.get_backend_name() == "sqlite"
+        else {}
+    )
     engine = create_engine(url, connect_args=connect_args, pool_pre_ping=True)
     if url.get_backend_name() == "sqlite":
+        is_file_db = url.database not in (None, "", ":memory:")
+
         @event.listens_for(engine, "connect")
         def _enable_foreign_keys(connection, _record):
             cursor = connection.cursor()
             cursor.execute("PRAGMA foreign_keys=ON")
+            if is_file_db:
+                cursor.execute("PRAGMA journal_mode=WAL")
+                cursor.execute("PRAGMA busy_timeout=5000")
             cursor.close()
 
     Base.metadata.create_all(engine)
@@ -483,6 +492,8 @@ def _normalize_database_url(database_url: str | Path | None) -> str:
         or os.environ.get("INSIGHTIQ_DATABASE_URL")
         or os.environ.get("DATABASE_URL")
     )
+    if isinstance(value, str):
+        value = value.strip() or None
     if value is None:
         path = DEFAULT_DATABASE_PATH
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -495,12 +506,24 @@ def _normalize_database_url(database_url: str | Path | None) -> str:
         return URL.create("sqlite", database=str(path)).render_as_string(hide_password=False)
     if value.startswith("sqlite:"):
         url = make_url(value)
-        if url.get_backend_name() == "sqlite" and url.database not in (None, ":memory:"):
-            Path(url.database).expanduser().resolve().parent.mkdir(parents=True, exist_ok=True)
+        if url.get_backend_name() == "sqlite" and url.database not in (None, "", ":memory:"):
+            raw_db_path = Path(url.database).expanduser()
+            resolved_db_path = (
+                raw_db_path if raw_db_path.is_absolute() else (ROOT_DIR / raw_db_path)
+            ).resolve()
+            resolved_db_path.parent.mkdir(parents=True, exist_ok=True)
+            return URL.create("sqlite", database=str(resolved_db_path)).render_as_string(
+                hide_password=False
+            )
         return value
-    path = Path(value).expanduser().resolve()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    return URL.create("sqlite", database=str(path)).render_as_string(hide_password=False)
+    if "://" in value:
+        if value.startswith("postgres://"):
+            return "postgresql://" + value[len("postgres://") :]
+        return value
+    path = Path(value).expanduser()
+    resolved = (path if path.is_absolute() else (ROOT_DIR / path)).resolve()
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    return URL.create("sqlite", database=str(resolved)).render_as_string(hide_password=False)
 
 
 @contextmanager
