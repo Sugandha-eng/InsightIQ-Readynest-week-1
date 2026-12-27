@@ -1,0 +1,81 @@
+:root {
+  --navy: #102a43;
+  --teal: #0f9d9a;
+  --white: #ffffff;
+  --surface: #f3f6f8;
+  --text: #243b53;
+  --muted: #627d98;
+}
+
+.stApp {
+  background: var(--surface);
+  color: var(--text);
+}
+
+[data-testid="stSidebar"] {
+  background: var(--navy);
+}
+
+[data-testid="stSidebar"] * {
+  color: var(--white);
+}
+
+[data-testid="stSidebar"] hr {
+  border-color: rgb(255 255 255 / 20%);
+}
+
+.block-container {
+  max-width: 1440px;
+  padding-top: 2rem;
+  padding-bottom: 3rem;
+}
+
+h1,
+h2,
+h3 {
+  color: var(--navy);
+  letter-spacing: -0.02em;
+}
+
+[data-testid="stAlert"] {
+  border-radius: 0.75rem;
+}
+
+[data-testid="stMetric"] {
+  height: 100%;
+  padding: 1rem 1.1rem;
+  background: var(--white);
+  border: 1px solid #e1e8ed;
+  border-radius: 0.9rem;
+  box-shadow: 0 0.2rem 0.8rem rgb(16 42 67 / 6%);
+}
+
+[data-testid="stMetricLabel"] {
+  color: var(--muted);
+  font-weight: 600;
+}
+
+[data-testid="stMetricValue"] {
+  color: var(--navy);
+  font-weight: 700;
+}
+
+[data-testid="stPlotlyChart"] {
+  border-radius: 0.75rem;
+}
+
+.stButton > button,
+.stDownloadButton > button {
+  border-radius: 0.65rem;
+  font-weight: 600;
+}
+
+@media (max-width: 768px) {
+  .block-container {
+    padding: 1.25rem 1rem 2rem;
+  }
+
+  [data-testid="stMetric"] {
+    padding: 0.8rem;
+  }
+}

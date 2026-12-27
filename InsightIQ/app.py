@@ -1,0 +1,321 @@
+"""InsightIQ application entry point and shared dataset/filter controller."""
+
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+
+import pandas as pd
+import streamlit as st
+
+from src.analysis import filter_dataframe
+from src.data_loader import (
+    CANONICAL_FIELD_LABELS,
+    DatasetLoadError,
+    apply_column_mapping,
+    detect_column_mapping,
+    find_csv_files,
+    load_csv,
+    missing_required_fields,
+    preferred_dataset_index,
+)
+from src.database import DatabaseIntegrationError, import_dataset
+
+
+ROOT_DIR = Path(__file__).resolve().parent
+RAW_DIR = ROOT_DIR / "data" / "raw"
+CLEANED_PATH = ROOT_DIR / "data" / "processed" / "cleaned_superstore.csv"
+UNMAPPED_OPTION = "(not mapped)"
+GLOBAL_FILTERS_KEY = "insightiq_global_filters"
+GLOBAL_FILTER_KEYS = {
+    "date_range": "insightiq_global_date",
+    "region": "insightiq_global_region",
+    "state": "insightiq_global_state",
+    "category": "insightiq_global_category",
+    "sub_category": "insightiq_global_sub_category",
+    "segment": "insightiq_global_segment",
+}
+
+
+def _persist_global_filters() -> None:
+    saved = dict(st.session_state.get(GLOBAL_FILTERS_KEY, {}))
+    for field, key in GLOBAL_FILTER_KEYS.items():
+        if key in st.session_state:
+            saved[field] = st.session_state[key]
+    st.session_state[GLOBAL_FILTERS_KEY] = saved
+
+st.set_page_config(
+    page_title="InsightIQ | Business Intelligence",
+    page_icon="📊",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+stylesheet = ROOT_DIR / "assets" / "style.css"
+st.markdown(
+    f"<style>{stylesheet.read_text(encoding='utf-8')}</style>",
+    unsafe_allow_html=True,
+)
+
+with st.sidebar:
+    st.title("InsightIQ")
+    st.caption("Business Intelligence & Sales Analytics")
+    st.divider()
+    st.subheader("Data source")
+    source_options = ["Cleaned Kaggle dataset", "Raw Kaggle dataset", "Upload a CSV"]
+    source_choice = st.radio(
+        "Choose dataset",
+        source_options,
+        key="insightiq_source_choice",
+    )
+
+dataframe: pd.DataFrame | None = None
+source_name = ""
+source_type = "unknown"
+if source_choice == "Cleaned Kaggle dataset":
+    source_type = "cleaned"
+    if CLEANED_PATH.is_file():
+        source_name = CLEANED_PATH.name
+        try:
+            dataframe = load_csv(CLEANED_PATH)
+        except DatasetLoadError as error:
+            st.error(str(error))
+    else:
+        st.info(
+            "The cleaned Kaggle dataset is not present yet. Choose the raw dataset "
+            "and run cleaning from **Data Quality**, or upload a CSV."
+        )
+elif source_choice == "Raw Kaggle dataset":
+    source_type = "raw"
+    csv_files = find_csv_files(RAW_DIR)
+    if not csv_files:
+        st.info(
+            "No source CSV was found in `data/raw/`. Add the real Kaggle CSV there "
+            "or choose **Upload a CSV**."
+        )
+    else:
+        source_type = "raw"
+        selected_path = st.sidebar.selectbox(
+            "Available raw CSV",
+            csv_files,
+            index=preferred_dataset_index(csv_files),
+            format_func=lambda path: path.name,
+        )
+        source_name = selected_path.name
+        try:
+            dataframe = load_csv(selected_path)
+        except DatasetLoadError as error:
+            st.error(str(error))
+else:
+    source_type = "upload"
+    uploaded_file = st.sidebar.file_uploader(
+        "Choose a CSV file",
+        type=["csv"],
+        help="An order date and sales amount are required.",
+    )
+    if uploaded_file is not None:
+        source_name = uploaded_file.name
+        try:
+            dataframe = load_csv(uploaded_file)
+        except DatasetLoadError as error:
+            st.error(str(error))
+
+if dataframe is not None:
+    detected_mapping = detect_column_mapping(list(dataframe.columns))
+    column_signature = hashlib.sha256(
+        "\x1f".join(map(str, dataframe.columns)).encode("utf-8")
+    ).hexdigest()[:12]
+    mapping: dict[str, str] = {}
+    with st.sidebar.expander("Review column mapping", expanded=False):
+        for canonical, label in CANONICAL_FIELD_LABELS.items():
+            options = [UNMAPPED_OPTION, *map(str, dataframe.columns)]
+            detected = detected_mapping.get(canonical)
+            default = detected if detected in options else UNMAPPED_OPTION
+            selected = st.selectbox(
+                f"{label}{' (required)' if canonical in ('order_date', 'sales') else ''}",
+                options,
+                index=options.index(default),
+                key=f"insightiq_mapping_{column_signature}_{canonical}",
+            )
+            if selected != UNMAPPED_OPTION:
+                mapping[canonical] = selected
+    try:
+        dataframe = apply_column_mapping(dataframe, mapping)
+    except DatasetLoadError as error:
+        st.error(f"Column mapping error: {error}")
+        dataframe = None
+
+if dataframe is not None:
+    missing_fields = missing_required_fields(dataframe)
+    if missing_fields:
+        st.error(
+            "Map the required **Order Date** and **Sales** columns under "
+            "**Review column mapping** before using the dashboard."
+        )
+        dataframe = None
+
+if dataframe is None:
+    st.session_state.pop("insightiq_active_dataframe", None)
+    st.session_state.pop("insightiq_filtered_dataframe", None)
+    st.session_state.pop("insightiq_source_type", None)
+    st.session_state.pop("insightiq_dataset_id", None)
+    st.session_state.pop("insightiq_database_import_marker", None)
+else:
+    st.session_state["insightiq_active_dataframe"] = dataframe.copy()
+    st.session_state["insightiq_source_name"] = source_name
+    st.session_state["insightiq_source_type"] = source_type
+    signature = hashlib.sha256(
+        pd.util.hash_pandas_object(dataframe, index=True).values.tobytes()
+    ).hexdigest()
+    import_marker = hashlib.sha256(
+        f"{source_type}\x1f{source_name}\x1f{signature}".encode("utf-8")
+    ).hexdigest()
+    if (
+        st.session_state.get("insightiq_database_import_marker") != import_marker
+        or st.session_state.get("insightiq_dataset_id") is None
+    ):
+        try:
+            import_result = import_dataset(
+                dataframe,
+                source_name=source_name,
+                source_type=source_type,
+            )
+        except DatabaseIntegrationError as error:
+            st.error(f"Could not save this dataset to the local database: {error}")
+            st.session_state.pop("insightiq_dataset_id", None)
+        else:
+            st.session_state["insightiq_dataset_id"] = import_result.dataset_id
+            st.session_state["insightiq_database_import_marker"] = import_marker
+    signature_key = "insightiq_filter_dataset_signature"
+    if st.session_state.get(signature_key) != signature:
+        for key in list(st.session_state):
+            if str(key).startswith("insightiq_global_"):
+                st.session_state.pop(key, None)
+        st.session_state.pop(GLOBAL_FILTERS_KEY, None)
+        st.session_state[signature_key] = signature
+
+    valid_dates = pd.to_datetime(
+        dataframe.get("order_date", pd.Series(dtype="datetime64[ns]")),
+        errors="coerce",
+        format="mixed",
+    ).dropna()
+    filter_defaults: dict[str, object] = {}
+    if not valid_dates.empty:
+        filter_defaults["insightiq_global_date"] = (
+            valid_dates.min().date(),
+            valid_dates.max().date(),
+        )
+
+    filter_dimensions = (
+        ("region", "Region"),
+        ("state", "State"),
+        ("category", "Category"),
+        ("sub_category", "Sub-Category"),
+        ("segment", "Customer Segment"),
+    )
+    dimension_options: dict[str, list[str]] = {}
+    for column, label in filter_dimensions:
+        if column in dataframe.columns:
+            options = sorted(dataframe[column].dropna().astype(str).unique().tolist())
+            dimension_options[column] = options
+            filter_defaults[f"insightiq_global_{column}"] = options
+
+    saved_filters = st.session_state.get(GLOBAL_FILTERS_KEY, {})
+    field_by_key = {key: field for field, key in GLOBAL_FILTER_KEYS.items()}
+    for key, default in filter_defaults.items():
+        field = field_by_key.get(key)
+        saved_value = saved_filters.get(field) if field else None
+        if field in dimension_options:
+            valid_options = dimension_options[field]
+            value = (
+                [item for item in saved_value if item in valid_options]
+                if isinstance(saved_value, (list, tuple))
+                else default
+            )
+        elif field == "date_range" and isinstance(saved_value, (list, tuple)):
+            value = tuple(saved_value)
+        else:
+            value = default
+        st.session_state[key] = value
+
+    with st.sidebar:
+        st.divider()
+        st.subheader("Global filters")
+        if st.button("Reset global filters", key="insightiq_global_reset", width="stretch"):
+            for key, default in filter_defaults.items():
+                st.session_state[key] = default
+            st.session_state[GLOBAL_FILTERS_KEY] = {
+                field: filter_defaults[key]
+                for field, key in GLOBAL_FILTER_KEYS.items()
+                if key in filter_defaults
+            }
+
+        selected_dates = None
+        if "insightiq_global_date" in filter_defaults:
+            selected_dates = st.date_input(
+                "Order date range",
+                min_value=valid_dates.min().date(),
+                max_value=valid_dates.max().date(),
+                key="insightiq_global_date",
+                on_change=_persist_global_filters,
+            )
+
+        selected_dimensions: dict[str, list[str]] = {}
+        for column, label in filter_dimensions:
+            if column not in dimension_options:
+                continue
+            selected_dimensions[column] = st.multiselect(
+                label,
+                dimension_options[column],
+                key=f"insightiq_global_{column}",
+                on_change=_persist_global_filters,
+            )
+
+    date_range = None
+    if selected_dates is not None:
+        if isinstance(selected_dates, (tuple, list)):
+            start_date = selected_dates[0] if selected_dates else None
+            end_date = selected_dates[-1] if selected_dates else None
+        else:
+            start_date = end_date = selected_dates
+        date_range = (start_date, end_date)
+
+    st.session_state["insightiq_filtered_dataframe"] = filter_dataframe(
+        dataframe,
+        date_range=date_range,
+        regions=selected_dimensions.get("region"),
+        states=selected_dimensions.get("state"),
+        categories=selected_dimensions.get("category"),
+        sub_categories=selected_dimensions.get("sub_category"),
+        segments=selected_dimensions.get("segment"),
+    )
+    st.session_state[GLOBAL_FILTERS_KEY] = {
+        "date_range": date_range,
+        **selected_dimensions,
+    }
+
+    st.caption(
+        f"Active source: **{source_name}** · "
+        f"{len(st.session_state['insightiq_filtered_dataframe']):,} of "
+        f"{len(dataframe):,} rows match global filters."
+    )
+
+core_pages = [
+    st.Page("pages/1_Overview.py", title="Overview", icon=":material/dashboard:", default=True),
+    st.Page("pages/9_Data_Quality.py", title="Data Quality", icon=":material/health_and_safety:"),
+    st.Page("pages/7_Exploratory_Analysis.py", title="Exploratory Analysis", icon=":material/query_stats:"),
+    st.Page("pages/8_Customer_Segmentation.py", title="Customer Segmentation", icon=":material/groups:"),
+    st.Page("pages/2_Sales_Analytics.py", title="Sales Analytics", icon=":material/monitoring:"),
+    st.Page("pages/4_Regional_Analytics.py", title="Regional Analytics", icon=":material/map:"),
+    st.Page("pages/6_Reports.py", title="Reports", icon=":material/description:"),
+]
+additional_pages = [
+    st.Page("pages/3_Customer_Analytics.py", title="Customer Analytics", icon=":material/person_search:"),
+    st.Page("pages/5_Forecasting.py", title="Forecasting", icon=":material/timeline:"),
+]
+page = st.navigation(
+    {"InsightIQ": core_pages, "Additional": additional_pages},
+    position="sidebar",
+    expanded=True,
+)
+page.run()
