@@ -265,7 +265,13 @@ def filter_dataframe(
         column = _required_column(filtered, dimension)
         if column is None:
             continue
-        filtered = filtered.loc[filtered[column].isin(list(selected_values))]
+        selected_list = [str(item) for item in selected_values]
+        if pd.api.types.is_string_dtype(filtered[column].dtype) or pd.api.types.is_object_dtype(
+            filtered[column].dtype
+        ):
+            filtered = filtered.loc[filtered[column].isin(selected_list)]
+        else:
+            filtered = filtered.loc[filtered[column].astype("string").isin(selected_list)]
     return filtered.copy()
 
 

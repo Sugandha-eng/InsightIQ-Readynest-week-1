@@ -24,6 +24,7 @@ data/*.sqlite
 data/*.sqlite3
 !data/raw/.gitkeep
 !data/processed/.gitkeep
+!data/processed/cleaned_superstore.csv
 !data/exports/.gitkeep
 
 # OS / editor
