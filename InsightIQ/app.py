@@ -11,20 +11,25 @@ import streamlit as st
 from src.analysis import filter_dataframe
 from src.data_loader import (
     CANONICAL_FIELD_LABELS,
+    DEFAULT_DATASET_RELATIVE_PATH,
     DatasetLoadError,
+    REQUIRED_FIELDS,
     apply_column_mapping,
     detect_column_mapping,
-    find_csv_files,
     load_csv,
+    load_csv_bytes,
     missing_required_fields,
-    preferred_dataset_index,
+    resolve_default_dataset_path,
+    summarize_column_types,
 )
 from src.database import DatabaseIntegrationError, import_dataset
 
 
 ROOT_DIR = Path(__file__).resolve().parent
-RAW_DIR = ROOT_DIR / "data" / "raw"
-CLEANED_PATH = ROOT_DIR / "data" / "processed" / "cleaned_superstore.csv"
+DEFAULT_MODE = "Default Dataset"
+UPLOAD_MODE = "Custom CSV Upload"
+SOURCE_CHOICE_KEY = "insightiq_source_choice"
+UPLOADER_VERSION_KEY = "insightiq_uploader_version"
 UNMAPPED_OPTION = "(not mapped)"
 GLOBAL_FILTERS_KEY = "insightiq_global_filters"
 GLOBAL_FILTER_KEYS = {
@@ -37,12 +42,39 @@ GLOBAL_FILTER_KEYS = {
 }
 
 
+@st.cache_data(show_spinner="Loading default dataset...")
+def _load_default_csv_cached(
+    file_path: str,
+    modified_ns: int,
+    size_bytes: int,
+) -> pd.DataFrame:
+    del modified_ns, size_bytes
+    return load_csv(Path(file_path))
+
+
+@st.cache_data(show_spinner="Validating uploaded CSV...")
+def _load_uploaded_csv_cached(raw_bytes: bytes, source_name: str) -> pd.DataFrame:
+    return load_csv_bytes(raw_bytes, source_name=source_name)
+
+
+def _return_to_default_dataset() -> None:
+    st.session_state[SOURCE_CHOICE_KEY] = DEFAULT_MODE
+    st.session_state[UPLOADER_VERSION_KEY] = (
+        int(st.session_state.get(UPLOADER_VERSION_KEY, 0)) + 1
+    )
+    for key in list(st.session_state):
+        if str(key).startswith("insightiq_global_"):
+            st.session_state.pop(key, None)
+    st.session_state.pop(GLOBAL_FILTERS_KEY, None)
+
+
 def _persist_global_filters() -> None:
     saved = dict(st.session_state.get(GLOBAL_FILTERS_KEY, {}))
     for field, key in GLOBAL_FILTER_KEYS.items():
         if key in st.session_state:
             saved[field] = st.session_state[key]
     st.session_state[GLOBAL_FILTERS_KEY] = saved
+
 
 st.set_page_config(
     page_title="InsightIQ | Business Intelligence",
@@ -62,83 +94,108 @@ with st.sidebar:
     st.caption("Business Intelligence & Sales Analytics")
     st.divider()
     st.subheader("Data source")
-    source_options = ["Cleaned Kaggle dataset", "Raw Kaggle dataset", "Upload a CSV"]
+    source_options = [DEFAULT_MODE, UPLOAD_MODE]
     source_choice = st.radio(
-        "Choose dataset",
+        "Choose data source mode",
         source_options,
-        key="insightiq_source_choice",
+        key=SOURCE_CHOICE_KEY,
     )
 
 dataframe: pd.DataFrame | None = None
+raw_columns: list[str] = []
 source_name = ""
 source_type = "unknown"
-if source_choice == "Cleaned Kaggle dataset":
-    source_type = "cleaned"
-    if CLEANED_PATH.is_file():
-        source_name = CLEANED_PATH.name
-        try:
-            dataframe = load_csv(CLEANED_PATH)
-        except DatasetLoadError as error:
-            st.error(str(error))
-    else:
-        st.info(
-            "The cleaned Kaggle dataset is not present yet. Choose the raw dataset "
-            "and run cleaning from **Data Quality**, or upload a CSV."
-        )
-elif source_choice == "Raw Kaggle dataset":
+
+if source_choice == DEFAULT_MODE:
     source_type = "raw"
-    csv_files = find_csv_files(RAW_DIR)
-    if not csv_files:
+    default_path = resolve_default_dataset_path(ROOT_DIR)
+    if default_path is None:
         st.info(
-            "No source CSV was found in `data/raw/`. Add the real Kaggle CSV there "
-            "or choose **Upload a CSV**."
+            f"No default CSV was found at `{DEFAULT_DATASET_RELATIVE_PATH.as_posix()}`. "
+            "Add your preloaded `Sample - Superstore.csv` there (or configure "
+            "`INSIGHTIQ_DEFAULT_DATASET`), or switch to **Custom CSV Upload**."
         )
     else:
-        source_type = "raw"
-        selected_path = st.sidebar.selectbox(
-            "Available raw CSV",
-            csv_files,
-            index=preferred_dataset_index(csv_files),
-            format_func=lambda path: path.name,
-        )
-        source_name = selected_path.name
+        source_name = default_path.name
+        if "processed" in default_path.parts:
+            source_type = "cleaned"
         try:
-            dataframe = load_csv(selected_path)
-        except DatasetLoadError as error:
-            st.error(str(error))
+            file_stat = default_path.stat()
+            dataframe = _load_default_csv_cached(
+                str(default_path),
+                file_stat.st_mtime_ns,
+                file_stat.st_size,
+            ).copy()
+        except (DatasetLoadError, OSError) as error:
+            st.error(f"Could not load default dataset `{source_name}`: {error}")
 else:
     source_type = "upload"
+    uploader_version = int(st.session_state.get(UPLOADER_VERSION_KEY, 0))
     uploaded_file = st.sidebar.file_uploader(
-        "Choose a CSV file",
+        "Upload a compatible CSV file",
         type=["csv"],
-        help="An order date and sales amount are required.",
+        key=f"insightiq_csv_uploader_{uploader_version}",
+        help=(
+            "Upload any CSV containing at least an Order Date and Sales column. "
+            "Supported column names are detected automatically without modifying "
+            "the default dataset."
+        ),
     )
-    if uploaded_file is not None:
+    st.sidebar.button(
+        "Return to default dataset",
+        key="insightiq_return_default_btn",
+        on_click=_return_to_default_dataset,
+        width="stretch",
+    )
+    if uploaded_file is None:
+        st.info(
+            "Upload a compatible CSV file in the sidebar to analyze custom data, "
+            "or select **Return to default dataset**."
+        )
+    else:
         source_name = uploaded_file.name
         try:
-            dataframe = load_csv(uploaded_file)
+            raw_bytes = uploaded_file.getvalue()
+            dataframe = _load_uploaded_csv_cached(raw_bytes, source_name).copy()
         except DatasetLoadError as error:
-            st.error(str(error))
+            st.error(f"Invalid CSV upload `{source_name}`: {error}")
 
 if dataframe is not None:
+    raw_columns = [str(column) for column in dataframe.columns]
+    detected_types = summarize_column_types(dataframe)
     detected_mapping = detect_column_mapping(list(dataframe.columns))
     column_signature = hashlib.sha256(
-        "\x1f".join(map(str, dataframe.columns)).encode("utf-8")
+        "\x1f".join(raw_columns).encode("utf-8")
     ).hexdigest()[:12]
     mapping: dict[str, str] = {}
     with st.sidebar.expander("Review column mapping", expanded=False):
+        st.caption(
+            f"Detected {len(detected_mapping)} supported column(s) out of "
+            f"{len(raw_columns)} column(s)."
+        )
         for canonical, label in CANONICAL_FIELD_LABELS.items():
-            options = [UNMAPPED_OPTION, *map(str, dataframe.columns)]
+            options = [UNMAPPED_OPTION, *raw_columns]
             detected = detected_mapping.get(canonical)
             default = detected if detected in options else UNMAPPED_OPTION
             selected = st.selectbox(
-                f"{label}{' (required)' if canonical in ('order_date', 'sales') else ''}",
+                f"{label}{' (required)' if canonical in REQUIRED_FIELDS else ''}",
                 options,
                 index=options.index(default),
                 key=f"insightiq_mapping_{column_signature}_{canonical}",
             )
             if selected != UNMAPPED_OPTION:
                 mapping[canonical] = selected
+        st.dataframe(
+            detected_types.rename(
+                columns={
+                    "column": "Column",
+                    "pandas_dtype": "Dtype",
+                    "detected_type": "Detected type",
+                }
+            ),
+            width="stretch",
+            hide_index=True,
+        )
     try:
         dataframe = apply_column_mapping(dataframe, mapping)
     except DatasetLoadError as error:
@@ -148,15 +205,20 @@ if dataframe is not None:
 if dataframe is not None:
     missing_fields = missing_required_fields(dataframe)
     if missing_fields:
+        missing_labels = ", ".join(
+            CANONICAL_FIELD_LABELS.get(field, field) for field in missing_fields
+        )
         st.error(
-            "Map the required **Order Date** and **Sales** columns under "
-            "**Review column mapping** before using the dashboard."
+            f"Missing required column(s): **{missing_labels}**. "
+            "Map them under **Review column mapping** in the sidebar before using "
+            f"the dashboard. Available CSV columns: {', '.join(raw_columns)}."
         )
         dataframe = None
 
 if dataframe is None:
     st.session_state.pop("insightiq_active_dataframe", None)
     st.session_state.pop("insightiq_filtered_dataframe", None)
+    st.session_state.pop("insightiq_source_name", None)
     st.session_state.pop("insightiq_source_type", None)
     st.session_state.pop("insightiq_dataset_id", None)
     st.session_state.pop("insightiq_database_import_marker", None)
@@ -164,12 +226,13 @@ else:
     st.session_state["insightiq_active_dataframe"] = dataframe.copy()
     st.session_state["insightiq_source_name"] = source_name
     st.session_state["insightiq_source_type"] = source_type
-    signature = hashlib.sha256(
+    data_hash = hashlib.sha256(
         pd.util.hash_pandas_object(dataframe, index=True).values.tobytes()
     ).hexdigest()
-    import_marker = hashlib.sha256(
-        f"{source_type}\x1f{source_name}\x1f{signature}".encode("utf-8")
+    signature = hashlib.sha256(
+        f"{source_type}\x1f{source_name}\x1f{data_hash}".encode("utf-8")
     ).hexdigest()
+    import_marker = signature
     if (
         st.session_state.get("insightiq_database_import_marker") != import_marker
         or st.session_state.get("insightiq_dataset_id") is None
@@ -181,7 +244,7 @@ else:
                 source_type=source_type,
             )
         except DatabaseIntegrationError as error:
-            st.error(f"Could not save this dataset to the local database: {error}")
+            st.warning(f"Local database persistence unavailable: {error}")
             st.session_state.pop("insightiq_dataset_id", None)
         else:
             st.session_state["insightiq_dataset_id"] = import_result.dataset_id
@@ -223,6 +286,8 @@ else:
     saved_filters = st.session_state.get(GLOBAL_FILTERS_KEY, {})
     field_by_key = {key: field for field, key in GLOBAL_FILTER_KEYS.items()}
     for key, default in filter_defaults.items():
+        if key in st.session_state:
+            continue
         field = field_by_key.get(key)
         saved_value = saved_filters.get(field) if field else None
         if field in dimension_options:
@@ -232,8 +297,23 @@ else:
                 if isinstance(saved_value, (list, tuple))
                 else default
             )
-        elif field == "date_range" and isinstance(saved_value, (list, tuple)):
-            value = tuple(saved_value)
+        elif (
+            field == "date_range"
+            and isinstance(saved_value, (list, tuple))
+            and len(saved_value) > 0
+            and isinstance(default, tuple)
+            and len(default) == 2
+        ):
+            min_date, max_date = default
+            raw_start = pd.Timestamp(saved_value[0]).date()
+            raw_end = pd.Timestamp(saved_value[-1]).date()
+            clamped_start = max(min_date, min(max_date, raw_start))
+            clamped_end = max(min_date, min(max_date, raw_end))
+            value = (
+                (clamped_end, clamped_start)
+                if clamped_start > clamped_end
+                else (clamped_start, clamped_end)
+            )
         else:
             value = default
         st.session_state[key] = value
@@ -294,8 +374,9 @@ else:
         **selected_dimensions,
     }
 
+    mode_label = "Default Dataset" if source_type != "upload" else "Custom CSV Upload"
     st.caption(
-        f"Active source: **{source_name}** · "
+        f"Mode: **{mode_label}** · Active source: **{source_name}** · "
         f"{len(st.session_state['insightiq_filtered_dataframe']):,} of "
         f"{len(dataframe):,} rows match global filters."
     )

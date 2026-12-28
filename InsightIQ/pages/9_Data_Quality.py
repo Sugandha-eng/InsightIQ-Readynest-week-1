@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+from pathlib import Path
 
 import pandas as pd
 import plotly.express as px
@@ -15,11 +16,13 @@ from src.dashboard_state import (
 )
 from src.data_cleaning import (
     clean_data,
+    convert_data_types,
     detect_duplicates,
     detect_missing_values,
     detect_outliers,
     inspect_data,
 )
+from src.data_loader import summarize_column_types
 
 
 st.title("Data Quality")
@@ -46,11 +49,15 @@ with st.expander("Dataset preview and column types", expanded=True):
     with preview_columns[0]:
         st.dataframe(dataframe.head(10), width="stretch")
     with preview_columns[1]:
-        st.markdown("**Data types**")
-        data_types = inspection["column_data_types"].rename(
-            columns={"column": "Column", "data_type": "Data type"}
+        st.markdown("**Column names and data types**")
+        type_summary = summarize_column_types(dataframe).rename(
+            columns={
+                "column": "Column",
+                "pandas_dtype": "Pandas dtype",
+                "detected_type": "Detected type",
+            }
         )
-        st.dataframe(data_types, width="stretch", hide_index=True)
+        st.dataframe(type_summary, width="stretch", hide_index=True)
         st.markdown("**Detected field groups**")
         st.write(
             {
@@ -94,6 +101,68 @@ with quality_columns[1]:
         st.plotly_chart(figure, width="stretch")
         st.caption("IQR outliers are flagged for review and are never removed automatically.")
 
+with st.expander("Missing values table, summary statistics & observations", expanded=False):
+    st.markdown("**Missing values in each column**")
+    missing_display = missing.rename(
+        columns={
+            "column": "Column",
+            "missing_count": "Missing count",
+            "missing_percentage": "Missing (%)",
+        }
+    ).copy()
+    missing_display["Missing (%)"] = missing_display["Missing (%)"].round(2)
+    st.dataframe(missing_display, width="stretch", hide_index=True)
+
+    typed_preview = convert_data_types(dataframe)
+    numeric_cols = typed_preview.select_dtypes(include=["number"])
+    categorical_cols = typed_preview.select_dtypes(
+        include=["object", "string", "category", "bool"]
+    )
+    stat_tabs = st.tabs(["Numeric summary statistics", "Categorical summary statistics"])
+    with stat_tabs[0]:
+        if numeric_cols.empty or typed_preview.empty:
+            st.info("No numeric columns with data are available for summary statistics.")
+        else:
+            st.dataframe(numeric_cols.describe().T.round(2), width="stretch")
+    with stat_tabs[1]:
+        if categorical_cols.empty or typed_preview.empty:
+            st.info("No categorical columns with data are available for summary statistics.")
+        else:
+            st.dataframe(categorical_cols.describe().T, width="stretch")
+
+    st.markdown("**Data cleaning observations**")
+    observations: list[str] = [
+        f"Dataset shape: **{inspection['rows']:,} rows × {inspection['columns']:,} columns**.",
+    ]
+    total_missing = int(missing["missing_count"].sum())
+    if total_missing:
+        cols_with_missing = nonzero_missing["column"].tolist()
+        observations.append(
+            f"Found **{total_missing:,}** missing or blank cell(s) across "
+            f"{len(cols_with_missing)} column(s): {', '.join(cols_with_missing)}."
+        )
+    else:
+        observations.append("No missing or blank values detected in any column.")
+    if duplicates:
+        observations.append(
+            f"Detected **{duplicates:,}** exact duplicate row(s) that would be removed "
+            "in a non-destructive cleaning copy."
+        )
+    else:
+        observations.append("No exact duplicate rows detected.")
+    if not outliers.empty:
+        total_outliers = int(outliers["outlier_count"].sum())
+        if total_outliers:
+            flagged_cols = outliers.loc[outliers["outlier_count"].gt(0), "column"].tolist()
+            observations.append(
+                f"Flagged **{total_outliers:,}** IQR outlier value(s) across "
+                f"{', '.join(flagged_cols)} (retained for analytical review)."
+            )
+        else:
+            observations.append("No IQR outliers detected in numeric measure columns.")
+    for item in observations:
+        st.markdown(f"- {item}")
+
 signature = hashlib.sha256(
     pd.util.hash_pandas_object(dataframe, index=True).values.tobytes()
 ).hexdigest()
@@ -131,9 +200,13 @@ result = st.session_state.get(result_key)
 if result and result["signature"] == signature:
     cleaned = result["cleaned_dataframe"]
     report = result["quality_report"]
+    output_file = Path(result["output_path"])
+    try:
+        display_path = output_file.relative_to(ROOT_DIR).as_posix()
+    except ValueError:
+        display_path = output_file.name
     st.success(
-        "Cleaned dataset saved to "
-        f"`{result['output_path'].replace(str(ROOT_DIR) + '/', '')}`. "
+        f"Cleaned dataset saved to `{display_path}`. "
         "The original source file was not modified."
     )
 
@@ -193,6 +266,6 @@ if result and result["signature"] == signature:
     st.download_button(
         "Download cleaned CSV",
         data=cleaned.to_csv(index=False).encode("utf-8"),
-        file_name="cleaned_superstore.csv",
+        file_name=cleaned_output_path(get_source_type(), get_source_name()).name,
         mime="text/csv",
     )

@@ -22,6 +22,7 @@ def test_overview_starts_with_actual_superstore_kpis_and_charts():
 
     assert not app.exception
     metric_values = {metric.label: metric.value for metric in app.metric}
+    assert metric_values["Total Rows"] == "9,994"
     assert metric_values["Total Revenue"] == "$2,297,200.86"
     assert metric_values["Total Profit"] == "$286,397.02"
     assert metric_values["Total Orders"] == "5,009"
@@ -29,13 +30,32 @@ def test_overview_starts_with_actual_superstore_kpis_and_charts():
     assert metric_values["Total Quantity Sold"] == "37,873"
     assert len(app.get("plotly_chart")) == 8
     assert app.radio[0].options == [
-        "Cleaned Kaggle dataset",
-        "Raw Kaggle dataset",
-        "Upload a CSV",
+        "Default Dataset",
+        "Custom CSV Upload",
     ]
     assert {
         widget.label for widget in app.multiselect
     } >= {"Region", "State", "Category", "Sub-Category", "Customer Segment"}
+
+
+def test_custom_upload_mode_and_return_to_default_button():
+    app = AppTest.from_file(str(PROJECT_ROOT / "app.py"), default_timeout=30)
+    app.session_state["insightiq_source_choice"] = "Custom CSV Upload"
+    app.run()
+
+    assert not app.exception
+    assert app.radio[0].value == "Custom CSV Upload"
+    assert len(app.get("file_uploader")) == 1
+    assert any(button.label == "Return to default dataset" for button in app.button)
+
+    app_default = AppTest.from_file(str(PROJECT_ROOT / "app.py"), default_timeout=30)
+    app_default.session_state["insightiq_source_choice"] = "Default Dataset"
+    app_default.run()
+
+    assert not app_default.exception
+    assert app_default.radio[0].value == "Default Dataset"
+    metric_values = {metric.label: metric.value for metric in app_default.metric}
+    assert metric_values["Total Rows"] == "9,994"
 
 
 def test_core_sidebar_navigation_renders_existing_dashboard_modules():

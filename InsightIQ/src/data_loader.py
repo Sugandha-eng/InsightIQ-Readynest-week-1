@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import re
+from io import BytesIO
 from pathlib import Path
 from typing import IO
 
@@ -32,6 +34,9 @@ CANONICAL_FIELD_LABELS = {
 }
 
 REQUIRED_FIELDS = ("order_date", "sales")
+DEFAULT_DATASET_ENV = "INSIGHTIQ_DEFAULT_DATASET"
+DEFAULT_DATASET_RELATIVE_PATH = Path("data") / "processed" / "cleaned_superstore.csv"
+FALLBACK_RAW_RELATIVE_PATH = Path("data") / "raw" / "Sample - Superstore.csv"
 
 _ALIASES = {
     "order_date": ("orderdate", "dateoforder", "purchasedate", "transactiondate"),
@@ -57,8 +62,8 @@ def load_csv(source: str | Path | IO[bytes]) -> pd.DataFrame:
     source_name = getattr(source, "name", str(source))
     if isinstance(source, (str, Path)) and not Path(source).is_file():
         raise DatasetLoadError(
-            f"Dataset file not found: {source}. Add the Kaggle CSV to data/raw/ "
-            "or upload a CSV in the app."
+            f"Dataset file not found: {source}. Add Sample - Superstore.csv to "
+            "data/raw/ or switch to Custom CSV Upload."
         )
 
     try:
@@ -87,6 +92,69 @@ def load_csv(source: str | Path | IO[bytes]) -> pd.DataFrame:
         raise DatasetLoadError(f"The CSV file '{source_name}' has no columns.")
 
     return dataframe
+
+
+def load_csv_bytes(raw_bytes: bytes, source_name: str = "uploaded.csv") -> pd.DataFrame:
+    """Load a CSV from immutable bytes so uploaded data can be safely cached."""
+    buffer = BytesIO(raw_bytes)
+    buffer.name = source_name
+    return load_csv(buffer)
+
+
+def resolve_default_dataset_path(
+    root_dir: str | Path,
+    *,
+    env_override: str | None = None,
+) -> Path | None:
+    """Resolve the preloaded default CSV using configurable relative paths.
+
+    Priority:
+    1. ``INSIGHTIQ_DEFAULT_DATASET`` environment variable (or ``env_override``).
+    2. ``data/processed/cleaned_superstore.csv`` relative to ``root_dir``.
+    3. ``data/raw/Sample - Superstore.csv`` relative to ``root_dir``.
+    4. Preferred CSV found inside ``data/raw/``.
+    """
+    base_dir = Path(root_dir).resolve()
+    configured = (
+        env_override
+        if env_override is not None
+        else os.environ.get(DEFAULT_DATASET_ENV, "").strip()
+    )
+    if configured:
+        candidate = Path(configured)
+        resolved = candidate if candidate.is_absolute() else (base_dir / candidate)
+        return resolved if resolved.is_file() else None
+
+    primary = base_dir / DEFAULT_DATASET_RELATIVE_PATH
+    if primary.is_file():
+        return primary
+
+    fallback_raw = base_dir / FALLBACK_RAW_RELATIVE_PATH
+    if fallback_raw.is_file():
+        return fallback_raw
+
+    raw_files = find_csv_files(base_dir / "data" / "raw")
+    if raw_files:
+        return raw_files[preferred_dataset_index(raw_files)]
+
+    return None
+
+
+def summarize_column_types(dataframe: pd.DataFrame) -> pd.DataFrame:
+    """Summarize each column's pandas dtype and inferred semantic data type."""
+    rows = []
+    for column in dataframe.columns:
+        series = dataframe[column]
+        dtype_name = str(series.dtype)
+        inferred = _infer_semantic_type(series)
+        rows.append(
+            {
+                "column": str(column),
+                "pandas_dtype": dtype_name,
+                "detected_type": inferred,
+            }
+        )
+    return pd.DataFrame(rows, columns=["column", "pandas_dtype", "detected_type"])
 
 
 def find_csv_files(raw_dir: str | Path) -> list[Path]:
@@ -168,6 +236,29 @@ def apply_column_mapping(
 def missing_required_fields(dataframe: pd.DataFrame) -> list[str]:
     """Return required canonical sales fields not present after mapping."""
     return [field for field in REQUIRED_FIELDS if field not in dataframe.columns]
+
+
+def _infer_semantic_type(series: pd.Series) -> str:
+    if pd.api.types.is_bool_dtype(series.dtype):
+        return "Boolean"
+    if pd.api.types.is_datetime64_any_dtype(series.dtype):
+        return "Datetime"
+    if pd.api.types.is_numeric_dtype(series.dtype):
+        return "Numeric"
+    non_null = series.dropna()
+    if non_null.empty:
+        return "Text / Empty"
+    sample = non_null.astype("string").str.strip()
+    sample = sample.loc[sample.ne("")].head(200)
+    if sample.empty:
+        return "Text / Empty"
+    parsed_numeric = pd.to_numeric(sample, errors="coerce")
+    if parsed_numeric.notna().mean() >= 0.9:
+        return "Numeric (text)"
+    parsed_dates = pd.to_datetime(sample, errors="coerce", format="mixed")
+    if parsed_dates.notna().mean() >= 0.8:
+        return "Datetime (text)"
+    return "Categorical / Text"
 
 
 def _normalize_header(value: object) -> str:

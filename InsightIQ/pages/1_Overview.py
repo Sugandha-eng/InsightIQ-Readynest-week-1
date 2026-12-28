@@ -72,11 +72,12 @@ try:
 except AnalysisDataError:
     customers_display = "N/A"
 
-kpi_columns = st.columns(4)
-kpi_columns[0].metric("Total Revenue", f"${revenue:,.2f}")
-kpi_columns[1].metric("Total Profit", profit_display)
-kpi_columns[2].metric("Total Orders", f"{calculate_total_orders(dataframe):,}")
-kpi_columns[3].metric("Total Customers", customers_display)
+kpi_columns = st.columns(5)
+kpi_columns[0].metric("Total Rows", f"{len(dataframe):,}")
+kpi_columns[1].metric("Total Revenue", f"${revenue:,.2f}")
+kpi_columns[2].metric("Total Profit", profit_display)
+kpi_columns[3].metric("Total Orders", f"{calculate_total_orders(dataframe):,}")
+kpi_columns[4].metric("Total Customers", customers_display)
 
 secondary_kpis = st.columns(3)
 secondary_kpis[0].metric(
@@ -329,3 +330,54 @@ else:
         "Latest Monthly Sales Growth",
         f"{latest.iloc[-1]:+.1f}%" if not latest.empty else "N/A",
     )
+
+    narrative_insights: list[str] = []
+    if best_category is not None and revenue > 0:
+        cat_share = float(best_category["sales"]) / revenue * 100.0
+        narrative_insights.append(
+            f"**Highest revenue category:** {best_category['category']} generated "
+            f"${float(best_category['sales']):,.2f} ({cat_share:.1f}% of filtered revenue)."
+        )
+    if best_region is not None and revenue > 0:
+        reg_share = float(best_region["sales"]) / revenue * 100.0
+        narrative_insights.append(
+            f"**Best-performing region:** {best_region['region']} led with "
+            f"${float(best_region['sales']):,.2f} ({reg_share:.1f}% of filtered revenue)."
+        )
+    if not monthly_sales.empty:
+        peak_month = monthly_sales.loc[monthly_sales["sales"].idxmax()]
+        trend_note = (
+            f" Latest month-over-month change is **{latest.iloc[-1]:+.1f}%**."
+            if not latest.empty
+            else ""
+        )
+        narrative_insights.append(
+            f"**Monthly revenue trend:** Peak sales occurred in "
+            f"{peak_month['month'].strftime('%B %Y')} "
+            f"(${float(peak_month['sales']):,.2f}).{trend_note}"
+        )
+    if _has_column(dataframe, "profit") and revenue != 0:
+        total_profit = calculate_total_profit(dataframe)
+        margin_pct = total_profit / revenue * 100.0
+        margin_detail = (
+            f"**Profitability:** Overall profit margin is **{margin_pct:.1f}%** "
+            f"(${total_profit:,.2f} profit on ${revenue:,.2f} revenue)."
+        )
+        if profitable_category is not None:
+            cat_profit_sorted = profit_analysis(dataframe).sort_values(
+                "profit", ascending=False, kind="stable"
+            )
+            if len(cat_profit_sorted) > 1:
+                lowest_cat = cat_profit_sorted.iloc[-1]
+                margin_detail += (
+                    f" Highest profit category: **{profitable_category['category']}** "
+                    f"(${float(profitable_category['profit']):,.2f}); lowest: "
+                    f"**{lowest_cat['category']}** "
+                    f"(${float(lowest_cat['profit']):,.2f})."
+                )
+        narrative_insights.append(margin_detail)
+
+    if narrative_insights:
+        st.markdown("**Key analytical takeaways**")
+        for bullet in narrative_insights:
+            st.markdown(f"- {bullet}")

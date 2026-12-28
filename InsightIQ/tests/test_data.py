@@ -10,7 +10,10 @@ from src.data_loader import (
     detect_column_mapping,
     find_csv_files,
     load_csv,
+    load_csv_bytes,
     missing_required_fields,
+    resolve_default_dataset_path,
+    summarize_column_types,
 )
 
 
@@ -101,3 +104,45 @@ def test_mapping_rejects_reusing_one_source_column():
             dataframe,
             {"sales": "Amount", "profit": "Amount"},
         )
+
+
+def test_load_csv_bytes_and_summarize_column_types():
+    raw = (
+        b"Order Date,Revenue,Region,Active\n"
+        b"2025-01-01,150.5,North,True\n"
+        b"2025-01-02,200.0,South,False\n"
+    )
+    dataframe = load_csv_bytes(raw, source_name="custom.csv")
+    summary = summarize_column_types(dataframe).set_index("column")
+
+    assert dataframe.shape == (2, 4)
+    assert summary.loc["Order Date", "detected_type"] == "Datetime (text)"
+    assert summary.loc["Revenue", "detected_type"] == "Numeric"
+    assert summary.loc["Region", "detected_type"] == "Categorical / Text"
+    assert summary.loc["Active", "detected_type"] == "Boolean"
+
+
+def test_resolve_default_dataset_path_priority_and_override(tmp_path):
+    raw_dir = tmp_path / "data" / "raw"
+    processed_dir = tmp_path / "data" / "processed"
+    raw_dir.mkdir(parents=True)
+    processed_dir.mkdir(parents=True)
+
+    assert resolve_default_dataset_path(tmp_path, env_override="") is None
+
+    raw_other = raw_dir / "other.csv"
+    raw_other.write_text("Order Date,Sales\n", encoding="utf-8")
+    assert resolve_default_dataset_path(tmp_path, env_override="") == raw_other
+
+    raw_superstore = raw_dir / "Sample - Superstore.csv"
+    raw_superstore.write_text("Order Date,Sales\n", encoding="utf-8")
+    assert resolve_default_dataset_path(tmp_path, env_override="") == raw_superstore
+
+    cleaned_file = processed_dir / "cleaned_superstore.csv"
+    cleaned_file.write_text("Order Date,Sales\n", encoding="utf-8")
+    assert resolve_default_dataset_path(tmp_path, env_override="") == cleaned_file
+
+    override = resolve_default_dataset_path(
+        tmp_path, env_override="data/raw/Sample - Superstore.csv"
+    )
+    assert override == raw_superstore
