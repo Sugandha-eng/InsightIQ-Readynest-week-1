@@ -26,9 +26,6 @@ from src.database import DatabaseIntegrationError, import_dataset
 
 
 ROOT_DIR = Path(__file__).resolve().parent
-DEFAULT_MODE = "Default Dataset"
-UPLOAD_MODE = "Custom CSV Upload"
-SOURCE_CHOICE_KEY = "insightiq_source_choice"
 UPLOADER_VERSION_KEY = "insightiq_uploader_version"
 UNMAPPED_OPTION = "(not mapped)"
 GLOBAL_FILTERS_KEY = "insightiq_global_filters"
@@ -58,7 +55,6 @@ def _load_uploaded_csv_cached(raw_bytes: bytes, source_name: str) -> pd.DataFram
 
 
 def _return_to_default_dataset() -> None:
-    st.session_state[SOURCE_CHOICE_KEY] = DEFAULT_MODE
     st.session_state[UPLOADER_VERSION_KEY] = (
         int(st.session_state.get(UPLOADER_VERSION_KEY, 0)) + 1
     )
@@ -91,19 +87,34 @@ if stylesheet.is_file():
     )
 
 default_dataset_path = resolve_default_dataset_path(ROOT_DIR)
-default_source_index = 0 if default_dataset_path is not None else 1
+uploader_version = int(st.session_state.get(UPLOADER_VERSION_KEY, 0))
 
 with st.sidebar:
     st.title("InsightIQ")
     st.caption("Business Intelligence & Sales Analytics")
     st.divider()
-    st.subheader("Data source")
-    source_options = [DEFAULT_MODE, UPLOAD_MODE]
-    source_choice = st.radio(
-        "Choose data source mode",
-        source_options,
-        index=default_source_index,
-        key=SOURCE_CHOICE_KEY,
+    st.subheader("Data Source")
+    uploaded_file = st.file_uploader(
+        "Upload your CSV",
+        type=["csv"],
+        key=f"insightiq_csv_uploader_{uploader_version}",
+        help=(
+            "Upload any CSV containing at least an Order Date and Sales column. "
+            "Leave empty to use the default cleaned_superstore.csv dataset."
+        ),
+    )
+    if uploaded_file is not None:
+        st.caption(f"Active mode: **Custom CSV** (`{uploaded_file.name}`)")
+    elif default_dataset_path is not None:
+        st.caption(f"Active mode: **Default** (`{default_dataset_path.name}`)")
+    else:
+        st.caption("Active mode: **No dataset loaded**")
+    st.button(
+        "Return to Default Dataset",
+        key="insightiq_return_default_btn",
+        on_click=_return_to_default_dataset,
+        disabled=(uploaded_file is None),
+        width="stretch",
     )
 
 dataframe: pd.DataFrame | None = None
@@ -111,14 +122,24 @@ raw_columns: list[str] = []
 source_name = ""
 source_type = "unknown"
 
-if source_choice == DEFAULT_MODE:
+if uploaded_file is not None:
+    source_type = "upload"
+    source_name = uploaded_file.name
+    try:
+        raw_bytes = uploaded_file.getvalue()
+        dataframe = _load_uploaded_csv_cached(raw_bytes, source_name).copy()
+    except DatasetLoadError as error:
+        st.error(
+            f"Invalid CSV upload `{source_name}`: {error} "
+            "Click **Return to Default Dataset** in the sidebar to restore the default data."
+        )
+else:
     source_type = "raw"
     default_path = default_dataset_path
     if default_path is None:
         st.info(
             f"No default CSV was found at `{DEFAULT_DATASET_RELATIVE_PATH.as_posix()}`. "
-            "Add your preloaded `Sample - Superstore.csv` there (or configure "
-            "`INSIGHTIQ_DEFAULT_DATASET`), or switch to **Custom CSV Upload**."
+            "Upload a compatible CSV using **Upload your CSV** in the sidebar."
         )
     else:
         source_name = default_path.name
@@ -133,37 +154,6 @@ if source_choice == DEFAULT_MODE:
             ).copy()
         except (DatasetLoadError, OSError) as error:
             st.error(f"Could not load default dataset `{source_name}`: {error}")
-else:
-    source_type = "upload"
-    uploader_version = int(st.session_state.get(UPLOADER_VERSION_KEY, 0))
-    uploaded_file = st.sidebar.file_uploader(
-        "Upload a compatible CSV file",
-        type=["csv"],
-        key=f"insightiq_csv_uploader_{uploader_version}",
-        help=(
-            "Upload any CSV containing at least an Order Date and Sales column. "
-            "Supported column names are detected automatically without modifying "
-            "the default dataset."
-        ),
-    )
-    st.sidebar.button(
-        "Return to default dataset",
-        key="insightiq_return_default_btn",
-        on_click=_return_to_default_dataset,
-        width="stretch",
-    )
-    if uploaded_file is None:
-        st.info(
-            "Upload a compatible CSV file in the sidebar to analyze custom data, "
-            "or select **Return to default dataset**."
-        )
-    else:
-        source_name = uploaded_file.name
-        try:
-            raw_bytes = uploaded_file.getvalue()
-            dataframe = _load_uploaded_csv_cached(raw_bytes, source_name).copy()
-        except DatasetLoadError as error:
-            st.error(f"Invalid CSV upload `{source_name}`: {error}")
 
 if dataframe is not None:
     raw_columns = [str(column) for column in dataframe.columns]
